@@ -1,7 +1,7 @@
 package index
 
 // schemaVersion is stored in the meta table and checked when opening an index.
-const schemaVersion = "2"
+const schemaVersion = "3"
 
 var schema = []string{
 	`CREATE TABLE meta (
@@ -46,15 +46,6 @@ var schema = []string{
 		token_count  INTEGER NOT NULL
 	)`,
 	`CREATE INDEX idx_sections_doc ON sections(document_id, ord)`,
-	`CREATE TABLE examples (
-		id          INTEGER PRIMARY KEY,
-		document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-		section_id  INTEGER REFERENCES sections(id) ON DELETE CASCADE,
-		ord         INTEGER NOT NULL,
-		lang        TEXT,
-		code        TEXT NOT NULL,
-		caption     TEXT
-	)`,
 	`CREATE VIRTUAL TABLE sections_fts USING fts5(
 		heading, heading_path, body_md, symbol,
 		content='sections', content_rowid='id',
