@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,10 +38,10 @@ type ClearResult struct {
 	HintRemoved bool
 }
 
-// Key identifies an answer by question, model, language and the exact chunks
-// used as context. Changing any of them, including the body of a chunk,
-// produces a different entry.
-func Key(question, model, answerLang string, chunks []Chunk) string {
+// Key identifies an answer by question, model, language, generation parameters
+// and the exact chunks used as context. Changing any of them, including the
+// body of a chunk, produces a different entry.
+func Key(question, model, answerLang string, temperature float64, maxTokens int, chunks []Chunk) string {
 	h := sha256.New()
 	writeField := func(s string) {
 		fmt.Fprintf(h, "%d:%s", len(s), s)
@@ -49,6 +50,8 @@ func Key(question, model, answerLang string, chunks []Chunk) string {
 	writeField(promptVersion)
 	writeField(model)
 	writeField(answerLang)
+	writeField(strconv.FormatFloat(temperature, 'g', -1, 64))
+	writeField(strconv.Itoa(maxTokens))
 	writeField(question)
 	for _, c := range chunks {
 		fmt.Fprintf(h, "%d:", c.N)

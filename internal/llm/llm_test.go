@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +71,7 @@ func TestAnswerRateLimited(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(testSettings(srv.URL))
+	c, _ := testClient(testSettings(srv.URL))
 	_, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es")
 	if !errors.Is(err, ErrRateLimited) {
 		t.Errorf("err = %v, want ErrRateLimited", err)
@@ -110,9 +111,293 @@ func TestAnswerModelNotFound(t *testing.T) {
 }
 
 func TestProviderErrorModelNotFoundByCode(t *testing.T) {
-	err := providerError(http.StatusBadRequest, []byte(`{"error":{"message":"unknown model","code":"model_not_found"}}`), "m")
+	err := providerError(http.StatusBadRequest, []byte(`{"error":{"message":"unknown model","code":"model_not_found"}}`), "m", 0)
 	if !errors.Is(err, ErrModelNotFound) {
 		t.Fatalf("err = %v, want ErrModelNotFound", err)
+	}
+}
+
+// sleepRecorder records retry delays without actually sleeping.
+type sleepRecorder struct {
+	delays []time.Duration
+}
+
+func (s *sleepRecorder) sleep(ctx context.Context, d time.Duration) error {
+	s.delays = append(s.delays, d)
+	return ctx.Err()
+}
+
+// testClient returns a client with deterministic backoff that does not wait.
+func testClient(s Settings) (*Client, *sleepRecorder) {
+	c := New(s)
+	rec := &sleepRecorder{}
+	c.sleep = rec.sleep
+	c.jitter = func(d time.Duration) time.Duration { return d }
+	return c, rec
+}
+
+func TestAnswerRetriesTransientStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{"429", http.StatusTooManyRequests},
+		{"500", http.StatusInternalServerError},
+		{"502", http.StatusBadGateway},
+		{"503", http.StatusServiceUnavailable},
+		{"504", http.StatusGatewayTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(tt.status)
+					return
+				}
+				io.WriteString(w, `{"choices":[{"message":{"content":"ok [1]"}}]}`)
+			}))
+			defer srv.Close()
+
+			c, rec := testClient(testSettings(srv.URL))
+			a, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es")
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if a.Text != "ok [1]" {
+				t.Errorf("texto = %q", a.Text)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Errorf("llamadas = %d, want 2", got)
+			}
+			if len(rec.delays) != 1 || rec.delays[0] != retryBase {
+				t.Errorf("esperas = %v", rec.delays)
+			}
+		})
+	}
+}
+
+func TestAnswerGivesUpAfterMaxAttempts(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	c, rec := testClient(testSettings(srv.URL))
+	_, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es")
+	if !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("err = %v, want ErrProviderUnavailable", err)
+	}
+	if got := calls.Load(); got != maxAttempts {
+		t.Errorf("llamadas = %d, want %d", got, maxAttempts)
+	}
+	if len(rec.delays) != maxAttempts-1 {
+		t.Errorf("esperas = %v", rec.delays)
+	}
+	if rec.delays[0] != retryBase || rec.delays[1] != 2*retryBase {
+		t.Errorf("backoff = %v", rec.delays)
+	}
+}
+
+func TestAnswerHonorsRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok [1]"}}]}`)
+	}))
+	defer srv.Close()
+
+	c, rec := testClient(testSettings(srv.URL))
+	if _, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.delays) != 1 || rec.delays[0] != 3*time.Second {
+		t.Errorf("esperas = %v, want 3s", rec.delays)
+	}
+}
+
+func TestAnswerDoesNotRetryWhenRetryAfterExceedsBudget(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c, rec := testClient(testSettings(srv.URL))
+	_, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("err = %v, want ErrRateLimited", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("llamadas = %d, want 1", got)
+	}
+	if len(rec.delays) != 0 {
+		t.Errorf("no debería esperar: %v", rec.delays)
+	}
+}
+
+func TestAnswerDoesNotRetryPermanentErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{"400", http.StatusBadRequest},
+		{"401", http.StatusUnauthorized},
+		{"404", http.StatusNotFound},
+		{"422", http.StatusUnprocessableEntity},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+
+			c, _ := testClient(testSettings(srv.URL))
+			if _, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es"); err == nil {
+				t.Fatal("se esperaba error")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("llamadas = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestAnswerStopsRetryingWhenContextIsCancelled(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := New(testSettings(srv.URL))
+	c.jitter = func(d time.Duration) time.Duration { return d }
+	c.sleep = func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	_, err := c.Answer(ctx, "q", []Chunk{{N: 1, Body: "x"}}, "es")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestAnswerAppliesTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		io.WriteString(w, `{"choices":[{"message":{"content":"tarde [1]"}}]}`)
+	}))
+	defer srv.Close()
+
+	s := testSettings(srv.URL)
+	s.Timeout = 50 * time.Millisecond
+	c, _ := testClient(s)
+	start := time.Now()
+	_, err := c.Answer(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es")
+	if err == nil {
+		t.Fatal("se esperaba timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("el timeout tardó %s", elapsed)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	if got := parseRetryAfter("7"); got != 7*time.Second {
+		t.Errorf("segundos = %v", got)
+	}
+	if got := parseRetryAfter("0"); got != 0 {
+		t.Errorf("cero = %v", got)
+	}
+	if got := parseRetryAfter("-5"); got != 0 {
+		t.Errorf("negativo = %v", got)
+	}
+	if got := parseRetryAfter(""); got != 0 {
+		t.Errorf("vacío = %v", got)
+	}
+	if got := parseRetryAfter("no es una fecha"); got != 0 {
+		t.Errorf("inválido = %v", got)
+	}
+	future := time.Now().Add(2 * time.Second).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(future); got <= 0 || got > 3*time.Second {
+		t.Errorf("fecha = %v", got)
+	}
+	past := time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(past); got != 0 {
+		t.Errorf("fecha pasada = %v", got)
+	}
+}
+
+func TestStreamIdleTimeout(t *testing.T) {
+	old := minStreamIdle
+	minStreamIdle = 80 * time.Millisecond
+	t.Cleanup(func() { minStreamIdle = old })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(400 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	s := testSettings(srv.URL)
+	s.Timeout = 80 * time.Millisecond
+	c, _ := testClient(s)
+	var buf bytes.Buffer
+	_, err := c.AnswerStream(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es", &buf)
+	if err == nil || !strings.Contains(err.Error(), "inactivo") {
+		t.Errorf("err = %v, want inactividad", err)
+	}
+	if buf.String() != "Hola" {
+		t.Errorf("stream = %q", buf.String())
+	}
+}
+
+func TestStreamIsNotRetriedAfterFirstDelta(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Parcial\"}}]}\n\n")
+		flusher.Flush()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		if conn, _, err := hj.Hijack(); err == nil {
+			conn.Close()
+		}
+	}))
+	defer srv.Close()
+
+	c, rec := testClient(testSettings(srv.URL))
+	var buf bytes.Buffer
+	_, err := c.AnswerStream(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es", &buf)
+	if err == nil {
+		t.Fatal("se esperaba un error de stream")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("llamadas = %d, want 1", got)
+	}
+	if len(rec.delays) != 0 {
+		t.Errorf("no debería reintentar: %v", rec.delays)
+	}
+	if buf.String() != "Parcial" {
+		t.Errorf("stream = %q", buf.String())
 	}
 }
 
@@ -274,7 +559,7 @@ func TestResolvePresetSurfacesKeyringError(t *testing.T) {
 func TestCacheRoundTrip(t *testing.T) {
 	c := NewCache(t.TempDir())
 	chunks := []Chunk{{N: 1, Symbol: "A", Heading: "H", URL: "u", Body: "b"}}
-	key := Key("q", "m", "es", chunks)
+	key := Key("q", "m", "es", 0, 600, chunks)
 
 	if _, ok := c.Get(key); ok {
 		t.Fatal("caché vacía devolvió un valor")
@@ -288,17 +573,23 @@ func TestCacheRoundTrip(t *testing.T) {
 		t.Errorf("got = %+v, ok=%v", got, ok)
 	}
 
-	if Key("q2", "m", "es", chunks) == key {
+	if Key("q2", "m", "es", 0, 600, chunks) == key {
 		t.Error("la clave no cambia con la pregunta")
 	}
-	if Key("q", "m", "en", chunks) == key {
+	if Key("q", "m", "en", 0, 600, chunks) == key {
 		t.Error("la clave no cambia con el idioma")
+	}
+	if Key("q", "m", "es", 0.5, 600, chunks) == key {
+		t.Error("la clave no cambia con temperature")
+	}
+	if Key("q", "m", "es", 0, 1200, chunks) == key {
+		t.Error("la clave no cambia con max_tokens")
 	}
 }
 
 func TestCacheKeyIncludesChunkContent(t *testing.T) {
 	base := []Chunk{{N: 1, Symbol: "A", Kind: "method", Heading: "H", URL: "u", Body: "b"}}
-	key := Key("q", "m", "es", base)
+	key := Key("q", "m", "es", 0, 600, base)
 
 	cases := []struct {
 		name   string
@@ -310,11 +601,11 @@ func TestCacheKeyIncludesChunkContent(t *testing.T) {
 		{"symbol", []Chunk{{N: 1, Symbol: "B", Kind: "method", Heading: "H", URL: "u", Body: "b"}}},
 	}
 	for _, tc := range cases {
-		if got := Key("q", "m", "es", tc.chunks); got == key {
+		if got := Key("q", "m", "es", 0, 600, tc.chunks); got == key {
 			t.Errorf("la clave no cambia con %s", tc.name)
 		}
 	}
-	if got := Key("q", "m", "es", []Chunk{{N: 1, Symbol: "A", Kind: "method", Heading: "H", URL: "u", Body: "b"}}); got != key {
+	if got := Key("q", "m", "es", 0, 600, []Chunk{{N: 1, Symbol: "A", Kind: "method", Heading: "H", URL: "u", Body: "b"}}); got != key {
 		t.Error("la misma entrada debería producir la misma clave")
 	}
 }
@@ -324,7 +615,7 @@ func TestCacheStatsAndClear(t *testing.T) {
 	c := NewCache(dir)
 	for _, q := range []string{"q1", "q2"} {
 		chunks := []Chunk{{N: 1, Symbol: "A", Heading: "H", URL: "u", Body: "b"}}
-		if err := c.Put(Key(q, "m", "es", chunks), Answer{Text: "hola [1]", Grounded: true}); err != nil {
+		if err := c.Put(Key(q, "m", "es", 0, 600, chunks), Answer{Text: "hola [1]", Grounded: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -457,7 +748,7 @@ func TestAnswerStreamProviderErrors(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			c := New(testSettings(srv.URL))
+			c, _ := testClient(testSettings(srv.URL))
 			var buf bytes.Buffer
 			_, err := c.AnswerStream(context.Background(), "q", []Chunk{{N: 1, Body: "x"}}, "es", &buf)
 			if !errors.Is(err, tt.want) {
