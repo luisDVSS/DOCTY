@@ -1,0 +1,50 @@
+version: 2
+
+project_name: docty
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: docty
+    main: ./cmd/docty
+    binary: docty
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/luisdvss/docty/internal/cli.version={{.Version}}
+      - -X github.com/luisdvss/docty/internal/cli.commit={{.ShortCommit}}
+      - -X github.com/luisdvss/docty/internal/cli.date={{.Date}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - readme.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
