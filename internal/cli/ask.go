@@ -5,18 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
-
 	"github.com/luisdvss/docty/internal/config"
 	"github.com/luisdvss/docty/internal/index"
 	"github.com/luisdvss/docty/internal/llm"
 	"github.com/luisdvss/docty/internal/mdrender"
 	"github.com/luisdvss/docty/internal/search"
 	"github.com/spf13/cobra"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 func newAskCmd() *cobra.Command {
@@ -119,7 +118,7 @@ func synthesize(cmd *cobra.Command, cfg config.Config, lang, question string, ma
 
 	answerLang := resolveAnswerLang(cfg, question)
 	cache := llm.NewCache(config.CacheDir())
-	key := llm.Key(question, settings.Model+"@"+settings.BaseURL, answerLang, chunks)
+	key := llm.Key(question, settings.Model+"@"+settings.BaseURL, answerLang, settings.Temperature, settings.MaxTokens, chunks)
 
 	var (
 		answer llm.Answer

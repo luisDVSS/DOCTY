@@ -448,10 +448,10 @@ func parseConfigValue(key, raw string) (any, error) {
 			return v, nil
 		}
 		return nil, fmt.Errorf("pager inválido %q: usa auto o never", raw)
-	case "bootstrap":
+	case "bootstrap", "auto_ask":
 		b, err := strconv.ParseBool(raw)
 		if err != nil {
-			return nil, fmt.Errorf("bootstrap debe ser true o false")
+			return nil, fmt.Errorf("%s debe ser true o false", key)
 		}
 		return b, nil
 	case "llm.provider":
@@ -514,7 +514,7 @@ func printConfigShow(w io.Writer, cfg config.Config, path string, exists bool, v
 		suffix = " (no existe, usando valores por defecto)"
 	}
 	fmt.Fprintf(w, "  config  %s%s\n\n", path, suffix)
-	for _, key := range []string{"default_lang", "format", "pager", "bootstrap"} {
+	for _, key := range []string{"default_lang", "format", "pager", "bootstrap", "auto_ask"} {
 		printConfigEntry(w, key, values[key], cfg.LLM.Provider)
 	}
 	fmt.Fprintln(w)

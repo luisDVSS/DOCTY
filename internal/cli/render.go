@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -14,10 +15,31 @@ import (
 	"github.com/luisdvss/docty/internal/mdrender"
 	"github.com/luisdvss/docty/internal/search"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 func mdOptions() mdrender.Options {
-	return mdrender.Options{Color: colorEnabled()}
+	return mdrender.Options{Color: colorEnabled(), Width: outputWidth()}
+}
+
+// outputWidth returns the width used to wrap human output. Markdown and JSON
+// keep long lines so pipes and diffs stay stable.
+func outputWidth() int {
+	if flagWidth > 0 {
+		return flagWidth
+	}
+	if outputMode() != formatTTY {
+		return 0
+	}
+	if v := strings.TrimSpace(os.Getenv("COLUMNS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 20 {
+			return n
+		}
+	}
+	if w, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w >= 20 {
+		return w
+	}
+	return 0
 }
 
 func mdOptionsFor(baseURL string) mdrender.Options {
@@ -217,7 +239,7 @@ func divider(header string) string {
 }
 
 // renderCandidates prints a disambiguation list.
-func renderCandidates(cmd *cobra.Command, query, lang string, docs []index.Doc) {
+func renderCandidates(cmd *cobra.Command, query, lang string, docs []index.Doc, showHint bool) {
 	if outputMode() == formatMarkdown {
 		renderCandidatesMD(cmd, query, lang, docs)
 		return
@@ -229,18 +251,20 @@ func renderCandidates(cmd *cobra.Command, query, lang string, docs []index.Doc) 
 		if limit > 6 {
 			limit = 6
 		}
-		for _, d := range docs[:limit] {
-			fmt.Fprintf(out, "  %s · %s\n", d.Symbol, kindLabel(d.Kind))
+		for i, d := range docs[:limit] {
+			fmt.Fprintf(out, "  [%d] %s · %s\n", i+1, d.Symbol, kindLabel(d.Kind))
 		}
 	} else {
-		for _, d := range docs {
-			fmt.Fprintf(out, "  %-40s %s\n", d.Symbol, kindLabel(d.Kind))
+		for i, d := range docs {
+			fmt.Fprintf(out, "  [%d] %-36s %s\n", i+1, d.Symbol, kindLabel(d.Kind))
 			if s := oneLine(d.Summary, 80); s != "" {
-				fmt.Fprintf(out, "  %-40s %s\n", "", s)
+				fmt.Fprintf(out, "      %-36s %s\n", "", s)
 			}
 		}
 	}
-	fmt.Fprintf(out, "\nSé más específico: docty %s %s\n", lang, candidateHint(docs))
+	if showHint {
+		fmt.Fprintf(out, "\nSé más específico: docty %s %s\n", lang, candidateHint(docs))
+	}
 }
 
 func renderCandidatesMD(cmd *cobra.Command, query, lang string, docs []index.Doc) {

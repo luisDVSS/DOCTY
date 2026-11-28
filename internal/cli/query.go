@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -11,6 +14,7 @@ import (
 	"github.com/luisdvss/docty/internal/ingest"
 	"github.com/luisdvss/docty/internal/source"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 // runQuery is the default command: docty [lang] <consulta...>
@@ -153,7 +157,7 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 	if _, ok, err := ix.Source(ctx, lang); err != nil {
 		return exitWith(3, "%v", err)
 	} else if !ok {
-		return exitWith(3, "el índice no contiene %s · ejecuta: docty index %s --from <ruta>", lang, lang)
+		return exitWith(3, "el índice no contiene %s · ejecuta: docty update %s (o docty index %s --from <ruta>)", lang, lang, lang)
 	}
 
 	start := time.Now()
@@ -192,7 +196,19 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 				if flagJSON {
 					return outputJSON(cmd, query, lang, "lookup", docsToResults(cands), time.Since(start))
 				}
-				renderCandidates(cmd, query, lang, cands)
+				interactive := isInteractiveDisambiguation(cmd)
+				renderCandidates(cmd, query, lang, cands, !interactive)
+				if interactive {
+					if chosen, ok := promptCandidateChoice(cmd, cands); ok {
+						full, err := ix.Lookup(ctx, lang, chosen.Symbol)
+						if err != nil {
+							return exitWith(3, "%v", err)
+						}
+						if full != nil {
+							return outputDocument(cmd, query, lang, full, time.Since(start))
+						}
+					}
+				}
 				return nil
 			}
 		} else {
@@ -215,10 +231,10 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 	}
 
 	// Free-form questions get a synthesized answer when a provider is
-	// configured; otherwise the retrieval output below is the answer.
+	// configured and auto_ask is enabled; otherwise retrieval output is shown.
 	var warnings []string
 	if forced == "auto" && strings.Contains(query, " ") {
-		if cfg, err := loadConfig(); err == nil {
+		if cfg, err := loadConfig(); err == nil && cfg.AutoAsk {
 			handled, w, err := synthesize(cmd, cfg, lang, query, matches, start)
 			if err != nil {
 				return err
@@ -442,4 +458,33 @@ func outputJSONMode(cmd *cobra.Command, query, lang, mode, engine string, result
 
 func outputJSON(cmd *cobra.Command, query, lang, mode string, results []jsonResult, elapsed time.Duration) error {
 	return outputJSONMode(cmd, query, lang, mode, "retrieval", results, nil, elapsed)
+}
+
+func isInteractiveDisambiguation(cmd *cobra.Command) bool {
+	if outputMode() != formatTTY {
+		return false
+	}
+	in, ok := cmd.InOrStdin().(*os.File)
+	if !ok || !term.IsTerminal(int(in.Fd())) {
+		return false
+	}
+	return isTerminalWriter(cmd.OutOrStdout())
+}
+
+func promptCandidateChoice(cmd *cobra.Command, cands []index.Doc) (index.Doc, bool) {
+	limit := len(cands)
+	if simpleMode() && limit > 6 {
+		limit = 6
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "\nElige [1-%d] (Enter para cancelar): ", limit)
+	reader := bufio.NewReader(cmd.InOrStdin())
+	line, err := reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return index.Doc{}, false
+	}
+	choice, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil || choice < 1 || choice > limit {
+		return index.Doc{}, false
+	}
+	return cands[choice-1], true
 }

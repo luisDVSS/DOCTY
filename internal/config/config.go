@@ -28,6 +28,7 @@ func Default() Config {
 		Format:      "auto",
 		Pager:       "auto",
 		Bootstrap:   true,
+		AutoAsk:     true,
 		LLM: LLM{
 			Provider:   "",
 			Model:      "",
@@ -46,6 +47,7 @@ type Config struct {
 	Format      string `toml:"format"`
 	Pager       string `toml:"pager"`
 	Bootstrap   bool   `toml:"bootstrap"`
+	AutoAsk     bool   `toml:"auto_ask"`
 	LLM         LLM    `toml:"llm"`
 }
 
@@ -182,6 +184,7 @@ type rawConfig struct {
 	Format      *string `toml:"format"`
 	Pager       *string `toml:"pager"`
 	Bootstrap   *bool   `toml:"bootstrap"`
+	AutoAsk     *bool   `toml:"auto_ask"`
 	LLM         *rawLLM `toml:"llm"`
 }
 
@@ -216,6 +219,9 @@ func markFileOrigins(raw rawConfig, origins map[string]Source) {
 	}
 	if raw.Bootstrap != nil {
 		origins["bootstrap"] = SourceConfig
+	}
+	if raw.AutoAsk != nil {
+		origins["auto_ask"] = SourceConfig
 	}
 	if raw.LLM == nil {
 		return
@@ -259,6 +265,7 @@ var knownKeys = []string{
 	"format",
 	"pager",
 	"bootstrap",
+	"auto_ask",
 	"llm.provider",
 	"llm.model",
 	"llm.base_url",
@@ -317,6 +324,8 @@ func Value(cfg Config, key string) (any, bool) {
 		return cfg.Pager, true
 	case "bootstrap":
 		return cfg.Bootstrap, true
+	case "auto_ask":
+		return cfg.AutoAsk, true
 	case "llm.provider":
 		return cfg.LLM.Provider, true
 	case "llm.model":

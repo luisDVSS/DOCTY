@@ -36,6 +36,7 @@ func setupCLI(t *testing.T) {
 	t.Setenv("DOCTY_LLM_BASE_URL", "")
 	t.Setenv("DOCTY_NO_PAGER", "1")
 	t.Setenv("DOCTY_FORMAT", "tty")
+	t.Setenv("COLUMNS", "")
 
 	docs, err := ingest.LoadDir("../../testdata/mdn")
 	if err != nil {
@@ -90,6 +91,37 @@ func exitCode(err error) int {
 		return -1
 	}
 	return 0
+}
+
+func TestOutputWidth(t *testing.T) {
+	old := flagWidth
+	t.Cleanup(func() { flagWidth = old })
+	oldFormat := cfgFormat
+	t.Cleanup(func() { cfgFormat = oldFormat })
+	cfgFormat = "tty"
+
+	flagWidth = 42
+	if got := outputWidth(); got != 42 {
+		t.Errorf("--width = %d, want 42", got)
+	}
+
+	flagWidth = 0
+	t.Setenv("COLUMNS", "70")
+	if got := outputWidth(); got != 70 {
+		t.Errorf("COLUMNS = %d, want 70", got)
+	}
+
+	t.Setenv("COLUMNS", "abc")
+	if got := outputWidth(); got != 0 {
+		t.Errorf("COLUMNS inválido = %d, want 0", got)
+	}
+
+	t.Setenv("DOCTY_FORMAT", "md")
+	t.Setenv("COLUMNS", "70")
+	cfgFormat = "md"
+	if got := outputWidth(); got != 0 {
+		t.Errorf("Markdown no debe envolverse: %d", got)
+	}
 }
 
 func TestCLILookupJSON(t *testing.T) {
@@ -244,7 +276,7 @@ func TestRenderCandidatesSimple(t *testing.T) {
 		{Symbol: "Map", Kind: "class", Summary: "The **Map** object holds key-value pairs."},
 		{Symbol: "Array.prototype.map", Kind: "method", Summary: "The **map()** method creates a new array."},
 	}
-	renderCandidates(root, "map", "js", docs)
+	renderCandidates(root, "map", "js", docs, true)
 
 	got := out.String()
 	if !strings.Contains(got, "Map · clase") || !strings.Contains(got, "Array.prototype.map · método") {
@@ -646,6 +678,21 @@ func TestCLIAskModelNotFoundFallsBack(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "Resultados para") {
 		t.Errorf("no cayó a los fragmentos:\n%s", stdout)
+	}
+}
+
+func TestCLITUIRequiresTerminal(t *testing.T) {
+	setupCLI(t)
+
+	_, stderr, err := runCLI(t, "tui")
+	if code := exitCode(err); code != 2 {
+		t.Errorf("exit = %d, want 2 (err=%v)", code, err)
+	}
+	if !strings.Contains(err.Error(), "terminal interactiva") {
+		t.Errorf("err = %v", err)
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q", stderr)
 	}
 }
 
@@ -1646,5 +1693,51 @@ func TestCLISourcesMarkdown(t *testing.T) {
 	}
 	if !strings.HasPrefix(stdout, "## Fuentes\n") || !strings.Contains(stdout, "- **js** — JavaScript") {
 		t.Errorf("sources Markdown inesperado:\n%s", stdout)
+	}
+}
+
+func TestCLIConfigAutoAsk(t *testing.T) {
+	setupCLI(t)
+
+	if _, _, err := runCLI(t, "config", "set", "auto_ask", "false"); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runCLI(t, "config", "get", "auto_ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "false") {
+		t.Errorf("se esperaba false en config get auto_ask, obtuvo: %q", stdout)
+	}
+}
+
+func TestCLICompleteQueryArgs(t *testing.T) {
+	setupCLI(t)
+
+	got, dir := completeQueryArgs(NewRoot(), []string{"js"}, "Array.")
+	if dir != 4 { // cobra.ShellCompDirectiveNoFileComp == 4
+		t.Errorf("directive = %v, se esperaba ShellCompDirectiveNoFileComp", dir)
+	}
+	found := false
+	for _, s := range got {
+		if s == "Array.prototype.map" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("no se sugirió Array.prototype.map en %v", got)
+	}
+}
+
+func TestCLISpanishHelp(t *testing.T) {
+	setupCLI(t)
+
+	stdout, _, err := runCLI(t, "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "Comandos disponibles:") || !strings.Contains(stdout, "Flags:") {
+		t.Errorf("ayuda no está en español:\n%s", stdout)
 	}
 }

@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
+	"github.com/luisdvss/docty/internal/config"
+	"github.com/luisdvss/docty/internal/source"
 	"github.com/spf13/cobra"
 )
 
@@ -35,6 +39,7 @@ var (
 	flagSimple     bool
 	flagRefresh    bool
 	flagStream     string
+	flagWidth      int
 )
 
 // Execute builds the command tree and returns the process exit code.
@@ -72,10 +77,11 @@ Ejemplos:
   docty config                       muestra la configuración y su origen
   docty cache                        revisa el tamaño de la caché
   docty doctor                       revisa el estado de la instalación`,
-		SilenceErrors: true,
-		SilenceUsage:  true,
-		Args:          cobra.ArbitraryArgs,
-		RunE:          runQuery,
+		SilenceErrors:     true,
+		SilenceUsage:      true,
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: completeQueryArgs,
+		RunE:              runQuery,
 	}
 
 	root.PersistentFlags().BoolVar(&flagJSON, "json", false, "salida JSON para scripts")
@@ -91,22 +97,107 @@ Ejemplos:
 	root.PersistentFlags().BoolVarP(&flagSimple, "simple", "s", false, "salida compacta para consultas y respuestas")
 	root.PersistentFlags().BoolVar(&flagRefresh, "refresh", false, "ignora la caché de respuestas")
 	root.PersistentFlags().StringVar(&flagStream, "stream", "auto", "streaming del LLM: auto, always, never")
+	root.PersistentFlags().IntVar(&flagWidth, "width", 0, "ancho de la salida TTY (0 = detectar automáticamente)")
+
+	getCmd := newGetCmd()
+	getCmd.ValidArgsFunction = completeQueryArgs
+	searchCmd := newSearchCmd()
+	searchCmd.ValidArgsFunction = completeQueryArgs
+	tuiCmd := newTUICmd()
+	tuiCmd.ValidArgsFunction = completeQueryArgs
 
 	root.AddCommand(newVersionCmd())
 	root.AddCommand(newDoctorCmd())
 	root.AddCommand(newIngestCmd())
 	root.AddCommand(newIndexCmd())
 	root.AddCommand(newUpdateCmd())
-	root.AddCommand(newGetCmd())
-	root.AddCommand(newSearchCmd())
+	root.AddCommand(getCmd)
+	root.AddCommand(searchCmd)
 	root.AddCommand(newAskCmd())
 	root.AddCommand(newListCmd())
 	root.AddCommand(newSourcesCmd())
 	root.AddCommand(newAuthCmd())
 	root.AddCommand(newConfigCmd())
 	root.AddCommand(newCacheCmd())
+	root.AddCommand(tuiCmd)
+	root.SetUsageTemplate(spanishUsageTemplate)
 	wrapJSONErrors(root)
 	return root
+}
+
+const spanishUsageTemplate = `Uso:{{if .Runnable}}
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [comando]{{end}}{{if gt (len .Aliases) 0}}
+
+Alias:
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+Ejemplos:
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+Comandos disponibles:{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
+
+{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
+
+Otros comandos:{{range $cmds}}{{if (and (eq .GroupID "") (or .IsAvailableCommand (eq .Name "help")))}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+Flags:
+{{.LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+Flags globales:
+{{.InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasHelpSubCommands}}
+
+Temas adicionales:{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+Usa "{{.CommandPath}} [comando] --help" para más información sobre un comando.{{end}}
+`
+
+func completeQueryArgs(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	lang := "js"
+	if cfg, err := config.Load(); err == nil && cfg.DefaultLang != "" {
+		lang = cfg.DefaultLang
+	}
+	if flagLang != "" {
+		lang = flagLang
+	}
+
+	var out []string
+	if len(args) == 0 {
+		for _, m := range source.All() {
+			if strings.HasPrefix(strings.ToLower(m.ID), strings.ToLower(toComplete)) {
+				out = append(out, m.ID)
+			}
+		}
+	} else if _, ok := source.Get(args[0]); ok && len(args) == 1 {
+		lang = args[0]
+	} else {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	ix, err := openIndex(lang)
+	if err != nil {
+		return out, cobra.ShellCompDirectiveNoFileComp
+	}
+	defer ix.Close()
+
+	symbols, err := ix.Symbols(context.Background(), lang)
+	if err != nil {
+		return out, cobra.ShellCompDirectiveNoFileComp
+	}
+	prefix := strings.ToLower(toComplete)
+	for _, s := range symbols {
+		if prefix == "" || strings.HasPrefix(strings.ToLower(s), prefix) {
+			out = append(out, s)
+			if len(out) >= 100 {
+				break
+			}
+		}
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp
 }
 
 // applyConfigFlag points the config loader at an explicit file.
