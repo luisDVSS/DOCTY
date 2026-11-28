@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -292,25 +295,47 @@ func statusFromSymbol(symbol string) string {
 // probeProvider checks the provider's /models endpoint. It returns the HTTP
 // status and latency; a network or request error is returned separately.
 func probeProvider(s llm.Settings) (int, time.Duration, error) {
+	status, latency, _, err := probeProviderModels(s)
+	return status, latency, err
+}
+
+func probeProviderModels(s llm.Settings) (int, time.Duration, []string, error) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	start := time.Now()
 	req, err := http.NewRequest(http.MethodGet, s.BaseURL+"/models", nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	if s.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+s.APIKey)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode, time.Since(start), nil
+
+	var models []string
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var payload struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if readErr == nil && json.Unmarshal(body, &payload) == nil {
+			for _, item := range payload.Data {
+				if item.ID != "" {
+					models = append(models, item.ID)
+				}
+			}
+		}
+	}
+	return resp.StatusCode, time.Since(start), models, nil
 }
 
 func checkProvider(s llm.Settings) (string, string) {
-	status, latency, err := probeProvider(s)
+	status, latency, models, err := probeProviderModels(s)
 	if err != nil {
 		return "✗", "sin conexión: " + err.Error()
 	}
@@ -322,6 +347,11 @@ func checkProvider(s llm.Settings) (string, string) {
 		return "·", "no verificable · " + detail
 	case status >= 400:
 		return "✗", detail
+	case len(models) > 0 && s.Model != "":
+		if slices.Contains(models, s.Model) {
+			return "✓", fmt.Sprintf("%s · modelo %s disponible", detail, s.Model)
+		}
+		return "✗", fmt.Sprintf("modelo %q no encontrado en el proveedor · %s", s.Model, detail)
 	default:
 		return "✓", detail
 	}
