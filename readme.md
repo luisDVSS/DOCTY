@@ -104,6 +104,8 @@ docty cache [stats]            muestra el tamaño y la antigüedad de la caché
 docty cache clear              elimina las respuestas y el aviso único del LLM
 docty cache path               muestra la ruta del directorio de caché
 docty tui [lang]               navegador interactivo de la documentación
+docty explain [lang] <q>       muestra cómo se interpreta y puntúa una consulta
+docty completion <shell>       genera script de autocompletado (bash/zsh/fish/powershell)
 docty version
 ```
 
@@ -125,6 +127,7 @@ Flags globales:
 | `--no-color` | desactiva los estilos ANSI (mantiene el renderizado) |
 | `--config` | ruta alternativa a `config.toml` |
 | `--verbose` | diagnóstico en stderr |
+| `--debug` | traza de recuperación en stderr |
 
 `--simple` solo cambia la salida humana; con `--json` el esquema y el contenido
 estructurado no se recortan. En `ask`, `--simple` muestra las fuentes citadas de
@@ -512,7 +515,7 @@ del proveedor usan servidores `httptest` y esperas inyectadas, así que
 
 ## Licencia y atribución
 
-El código de Docty se distribuye bajo la licencia del repositorio. El contenido
+El código de Docty se distribuye bajo la licencia [MIT](LICENSE). El contenido
 de la documentación indexada proviene de MDN y se rige por
 [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/); cada resultado
 incluye la URL de la fuente original.
