@@ -66,6 +66,14 @@ func Build(ctx context.Context, path string, m source.Manifest, version string, 
 	_ = os.Remove(tmp)
 	_ = os.Remove(tmp + "-journal")
 
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+			_ = os.Remove(tmp + "-journal")
+		}
+	}()
+
 	db, err := sql.Open("sqlite", tmp)
 	if err != nil {
 		return err
@@ -98,6 +106,7 @@ func Build(ctx context.Context, path string, m source.Manifest, version string, 
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	renamed = true
 	return nil
 }
 

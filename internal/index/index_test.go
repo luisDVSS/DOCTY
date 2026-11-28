@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -173,5 +174,27 @@ func TestBuildMatchQuery(t *testing.T) {
 		if got := BuildMatchQuery(tt.in); got != tt.want {
 			t.Errorf("BuildMatchQuery(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestBuildCleansTmpOnError(t *testing.T) {
+	docs, err := ingest.LoadDir("../../testdata/mdn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := source.Get("js")
+	if !ok {
+		t.Fatal("falta el manifest js")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	path := filepath.Join(t.TempDir(), "index.db")
+	if err := Build(ctx, path, m, "test", docs); err == nil {
+		t.Fatal("se esperaba un error con contexto cancelado")
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("archivo temporal no eliminado tras error: %v", err)
 	}
 }
