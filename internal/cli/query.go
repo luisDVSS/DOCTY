@@ -12,6 +12,7 @@ import (
 
 	"github.com/luisdvss/docty/internal/index"
 	"github.com/luisdvss/docty/internal/ingest"
+	"github.com/luisdvss/docty/internal/search"
 	"github.com/luisdvss/docty/internal/source"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -161,6 +162,7 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 	}
 
 	start := time.Now()
+	debugf(cmd, "query lang=%s mode=%s q=%q spanish=%v", lang, forced, query, search.IsSpanish(query))
 
 	if forced != "search" {
 		q := strings.TrimSpace(query)
@@ -170,6 +172,7 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 			if err != nil {
 				return exitWith(3, "%v", err)
 			}
+			debugf(cmd, "candidates=%d", len(cands))
 			switch {
 			case len(cands) == 1:
 				full, err := ix.Lookup(ctx, lang, cands[0].Symbol)
@@ -226,6 +229,7 @@ func executeQuery(cmd *cobra.Command, lang, query, forced string) error {
 	if err != nil {
 		return exitWith(3, "%v", err)
 	}
+	debugf(cmd, "search matches=%d elapsed=%s", len(matches), time.Since(start).Round(time.Millisecond))
 	if len(matches) == 0 {
 		return noResultsForIndex(cmd, ix, lang, query)
 	}

@@ -31,6 +31,7 @@ var (
 	flagConfig     string
 	flagLang       string
 	flagVerbose    bool
+	flagDebug      bool
 	flagNoPager    bool
 	flagNoLLM      bool
 	flagRequireLLM bool
@@ -89,6 +90,7 @@ Ejemplos:
 	root.PersistentFlags().StringVar(&flagConfig, "config", "", "ruta alternativa a config.toml")
 	root.PersistentFlags().StringVar(&flagLang, "lang", "", "lenguaje por defecto (ej. js)")
 	root.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "diagnóstico en stderr")
+	root.PersistentFlags().BoolVar(&flagDebug, "debug", false, "traza de recuperación en stderr")
 	root.PersistentFlags().BoolVar(&flagNoPager, "no-pager", false, "no usar paginador")
 	root.PersistentFlags().BoolVar(&flagNoLLM, "no-llm", false, "no sintetizar respuestas; solo fragmentos")
 	root.PersistentFlags().BoolVar(&flagRequireLLM, "require-llm", false, "falla si el LLM no está disponible")
@@ -119,7 +121,10 @@ Ejemplos:
 	root.AddCommand(newAuthCmd())
 	root.AddCommand(newConfigCmd())
 	root.AddCommand(newCacheCmd())
+	root.AddCommand(newExplainCmd())
+	root.AddCommand(newCompletionCmd())
 	root.AddCommand(tuiCmd)
+	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetUsageTemplate(spanishUsageTemplate)
 	wrapJSONErrors(root)
 	return root

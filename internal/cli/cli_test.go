@@ -1648,6 +1648,51 @@ func TestCLIDoctorJSON(t *testing.T) {
 	}
 }
 
+func TestCLIDoctorOnlineModelValidation(t *testing.T) {
+	setupCLI(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"modelo-valido"}]}`)
+	}))
+	defer srv.Close()
+
+	t.Setenv("DOCTY_LLM_PROVIDER", "openai-compatible")
+	t.Setenv("DOCTY_LLM_BASE_URL", srv.URL)
+	t.Setenv("DOCTY_LLM_MODEL", "modelo-valido")
+
+	stdout, _, err := runCLI(t, "doctor", "--online", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var okReport doctorReport
+	if err := json.Unmarshal([]byte(stdout), &okReport); err != nil {
+		t.Fatalf("JSON inválido: %v\n%s", err, stdout)
+	}
+	if okReport.Provider.Online == nil || okReport.Provider.Online.Status != statusOK {
+		t.Fatalf("esperaba online ok, got %+v", okReport.Provider.Online)
+	}
+
+	t.Setenv("DOCTY_LLM_MODEL", "modelo-inexistente")
+	stdout, _, err = runCLI(t, "doctor", "--online", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badReport doctorReport
+	if err := json.Unmarshal([]byte(stdout), &badReport); err != nil {
+		t.Fatalf("JSON inválido: %v\n%s", err, stdout)
+	}
+	if badReport.Provider.Online == nil || badReport.Provider.Online.Status != statusError {
+		t.Fatalf("esperaba online error por modelo inexistente, got %+v", badReport.Provider.Online)
+	}
+	if !strings.Contains(badReport.Provider.Online.Detail, "modelo-inexistente") {
+		t.Errorf("detalle inesperado: %q", badReport.Provider.Online.Detail)
+	}
+}
+
 func TestCLIMarkdownPipe(t *testing.T) {
 	setupCLI(t)
 	t.Setenv("DOCTY_FORMAT", "md")
@@ -1739,5 +1784,47 @@ func TestCLISpanishHelp(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "Comandos disponibles:") || !strings.Contains(stdout, "Flags:") {
 		t.Errorf("ayuda no está en español:\n%s", stdout)
+	}
+}
+
+func TestCLIExplainAndDebugAndCompletion(t *testing.T) {
+	setupCLI(t)
+
+	stdout, _, err := runCLI(t, "explain", "js", "copiar un objeto", "--json")
+	if err != nil {
+		t.Fatalf("explain --json: %v", err)
+	}
+	var rep explainReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("JSON inválido: %v\n%s", err, stdout)
+	}
+	if !rep.IsSpanish || !rep.Expanded || len(rep.Matches) == 0 || rep.Matches[0].Symbol != "Object.assign" {
+		t.Errorf("explain inesperado: %+v", rep)
+	}
+
+	stdout, _, err = runCLI(t, "explain", "js", "array.map")
+	if err != nil {
+		t.Fatalf("explain texto: %v", err)
+	}
+	if !strings.Contains(stdout, "Array.prototype.map") {
+		t.Errorf("explain texto sin candidato esperado:\n%s", stdout)
+	}
+
+	_, stderr, err := runCLI(t, "--debug", "search", "js", "copiar un objeto")
+	if err != nil {
+		t.Fatalf("--debug search: %v", err)
+	}
+	if !strings.Contains(stderr, "debug: query") || !strings.Contains(stderr, "search matches=") {
+		t.Errorf("stderr sin traza --debug:\n%s", stderr)
+	}
+
+	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
+		out, _, err := runCLI(t, "completion", sh)
+		if err != nil {
+			t.Fatalf("completion %s: %v", sh, err)
+		}
+		if len(out) == 0 {
+			t.Errorf("completion %s devolvió salida vacía", sh)
+		}
 	}
 }
