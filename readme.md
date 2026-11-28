@@ -26,7 +26,7 @@ v1 trabaja solo con JavaScript y usa el contenido de
 | Gestión de configuración (`docty config`) | ✅ |
 | Gestión de caché (`docty cache`) | ✅ |
 | Salida compacta (`--simple` / `-s`) | ✅ |
-| TUI | ⏳ |
+| TUI interactiva (Bubble Tea) | ✅ |
 
 ## Instalación
 
@@ -103,6 +103,7 @@ docty config path              muestra la ruta de config.toml
 docty cache [stats]            muestra el tamaño y la antigüedad de la caché
 docty cache clear              elimina las respuestas y el aviso único del LLM
 docty cache path               muestra la ruta del directorio de caché
+docty tui [lang]               navegador interactivo de la documentación
 docty version
 ```
 
@@ -119,6 +120,7 @@ Flags globales:
 | `--simple`, `-s` | salida compacta: resumen y sintaxis, menos fragmentos y fuentes citadas resumidas |
 | `--refresh` | ignora la caché de respuestas |
 | `--stream` | streaming del LLM: `auto` (TTY), `always` o `never` |
+| `--width N` | ancho de la salida TTY; `0` detecta `COLUMNS` o el tamaño del terminal |
 | `--no-pager` | no usar `less` |
 | `--no-color` | desactiva los estilos ANSI (mantiene el renderizado) |
 | `--config` | ruta alternativa a `config.toml` |
@@ -131,17 +133,50 @@ forma compacta y `--brief` las omite por completo.
 `format` controla la presentación: `auto` usa la salida humana en un terminal y
 Markdown plano en tuberías; `tty` fuerza la salida humana; `md` fuerza Markdown;
 `json` equivale a `--json`. En el modo TTY, Docty renderiza el Markdown de las
-páginas y de las respuestas: encabezados, negritas, código, listas, citas y
-enlaces con su URL. `--no-color` desactiva los estilos ANSI pero mantiene la
-estructura renderizada; `NO_COLOR` hace lo mismo desde el entorno. Las tuberías
-siguen recibiendo Markdown limpio.
+páginas y de las respuestas: encabezados, negritas, código, listas, citas,
+tablas GFM y enlaces con su URL. El texto se ajusta al ancho del terminal
+(`--width`, `COLUMNS` o el tamaño real de la TTY) con sangría francesa en listas
+y citas; las tablas reparten el ancho entre columnas y envuelven las celdas
+largas. Las palabras largas (identificadores, URLs) no se cortan. `--no-color`
+desactiva los estilos ANSI pero mantiene la estructura renderizada; `NO_COLOR`
+hace lo mismo desde el entorno. Las tuberías y `--json` siguen recibiendo
+Markdown limpio sin envolver.
 
 Con `--stream=auto` (por defecto) la respuesta del modelo se escribe según llega
 si stdout es un terminal. El renderizador ANSI procesa el stream por líneas, así
-que la respuesta sigue apareciendo de forma incremental. En tuberías, con
-`--json` o con `--stream=never` se espera la respuesta completa. Si el stream se
-interrumpe, se conserva lo ya recibido, se avisa por stderr y el proceso termina
-con exit 3; las respuestas incompletas no se guardan en caché.
+que la respuesta sigue apareciendo de forma incremental; las tablas se emiten
+como bloque cuando termina la última fila. En tuberías, con `--json` o con
+`--stream=never` se espera la respuesta completa. Si el stream se interrumpe, se
+conserva lo ya recibido, se avisa por stderr y el proceso termina con exit 3;
+las respuestas incompletas no se guardan en caché.
+
+Los errores transitorios del proveedor (408, 429 y 5xx) se reintentan hasta 3
+intentos en total, con espera exponencial (500 ms, 1 s, ±20 % de jitter, máximo
+8 s). Se respeta `Retry-After`; si pide esperar más de 30 s, Docty no bloquea y
+cae al modo de solo recuperación. Los errores permanentes (400, 401, 403, 404,
+422) no se reintentan. Cada intento sin streaming respeta `llm.timeout`; en
+streaming el límite es de inactividad (el mayor entre `llm.timeout` y 30 s), de
+modo que una respuesta larga no se corta por durar demasiado, pero una conexión
+colgada falla.
+
+### TUI
+
+```bash
+docty tui       # navegador interactivo para el lenguaje por defecto
+docty tui js
+```
+
+La TUI busca mientras escribes y marca con un punto verde (`●`) el panel activo:
+buscador, resultados o vista previa. `enter` abre la página y mueve el foco a la
+vista, así que las flechas, `pgup`/`pgdn`, `g`/`G` y la rueda del ratón
+scrollean el documento completo. `tab` y `shift+tab` recorren los tres paneles;
+`esc` retrocede uno. Al enfocar la vista, la lista se encoge para dejar más
+espacio de lectura y la cabecera muestra el porcentaje y la línea visible.
+
+Teclas: `enter` abrir, `a` preguntar al modelo (respuesta en streaming con
+fuentes), `/` volver al buscador, `o` abrir la fuente en el navegador, `y`
+copiar el símbolo, `q` o `ctrl+c` salir. Necesita una terminal interactiva; en
+una tubería falla con exit 2. Respeta `NO_COLOR` y `--no-color`.
 
 ### Ejemplos
 
@@ -177,6 +212,9 @@ docty config unset llm.model
 # caché de respuestas
 docty cache
 docty cache clear
+
+# navegador interactivo
+docty tui js
 
 # script-friendly
 docty js Object.assign --json | jq '.results[0].summary'
@@ -467,7 +505,10 @@ make vet
 ```
 
 Los fixtures de `testdata/mdn` son páginas reales de MDN usadas por los tests.
-La integración con el LLM se prueba con un servidor HTTP falso, sin red.
+La integración con el LLM se prueba con un servidor HTTP falso, sin red. La TUI
+se prueba con un `Searcher` falso y sin terminal real; los reintentos y timeouts
+del proveedor usan servidores `httptest` y esperas inyectadas, así que
+`go test ./...` no hace llamadas externas ni duerme de verdad.
 
 ## Licencia y atribución
 
