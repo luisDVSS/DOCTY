@@ -89,3 +89,15 @@ func TestIsSpanish(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkExpandQuery(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		ExpandQuery("cómo copiar un objeto en javascript")
+	}
+}
+
+func BenchmarkIsSpanish(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		IsSpanish("cómo copiar un objeto en javascript")
+	}
+}

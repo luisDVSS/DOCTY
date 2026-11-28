@@ -198,3 +198,110 @@ func TestBuildCleansTmpOnError(t *testing.T) {
 		t.Errorf("archivo temporal no eliminado tras error: %v", err)
 	}
 }
+
+func TestSearchGolden(t *testing.T) {
+	ix, _ := buildTestIndex(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		query      string
+		wantTop    string
+		wantSubstr string
+	}{
+		{query: "copiar un objeto", wantTop: "Object.assign"},
+		{query: "parse json string", wantTop: "JSON.parse"},
+		{query: "spread syntax", wantSubstr: "spread"},
+		{query: "callback function array", wantTop: "Array.prototype.map"},
+		{query: "iterar arreglo", wantTop: "Array.prototype.map"},
+	}
+
+	for _, tc := range cases {
+		matches, err := ix.Search(ctx, "js", tc.query, 5)
+		if err != nil {
+			t.Fatalf("Search(%q): %v", tc.query, err)
+		}
+		if len(matches) == 0 {
+			t.Fatalf("Search(%q) sin resultados", tc.query)
+		}
+		got := matches[0].Doc.Symbol
+		if tc.wantTop != "" && got != tc.wantTop {
+			t.Errorf("Search(%q) top = %q, want %q", tc.query, got, tc.wantTop)
+		}
+		if tc.wantSubstr != "" && !strings.Contains(strings.ToLower(got), tc.wantSubstr) {
+			t.Errorf("Search(%q) top = %q, want substring %q", tc.query, got, tc.wantSubstr)
+		}
+	}
+}
+
+func BenchmarkBuild(b *testing.B) {
+	docs, err := ingest.LoadDir("../../testdata/mdn")
+	if err != nil {
+		b.Fatal(err)
+	}
+	m, ok := source.Get("js")
+	if !ok {
+		b.Fatal("falta el manifest js")
+	}
+	ctx := context.Background()
+	dir := b.TempDir()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		path := filepath.Join(dir, "index.db")
+		if err := Build(ctx, path, m, "bench", docs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLookup(b *testing.B) {
+	docs, err := ingest.LoadDir("../../testdata/mdn")
+	if err != nil {
+		b.Fatal(err)
+	}
+	m, _ := source.Get("js")
+	path := filepath.Join(b.TempDir(), "index.db")
+	ctx := context.Background()
+	if err := Build(ctx, path, m, "bench", docs); err != nil {
+		b.Fatal(err)
+	}
+	ix, err := Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ix.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		doc, err := ix.Lookup(ctx, "js", "Array.prototype.map")
+		if err != nil || doc == nil {
+			b.Fatalf("Lookup: doc=%v err=%v", doc, err)
+		}
+	}
+}
+
+func BenchmarkSearch(b *testing.B) {
+	docs, err := ingest.LoadDir("../../testdata/mdn")
+	if err != nil {
+		b.Fatal(err)
+	}
+	m, _ := source.Get("js")
+	path := filepath.Join(b.TempDir(), "index.db")
+	ctx := context.Background()
+	if err := Build(ctx, path, m, "bench", docs); err != nil {
+		b.Fatal(err)
+	}
+	ix, err := Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ix.Close()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		matches, err := ix.Search(ctx, "js", "copiar un objeto", 10)
+		if err != nil || len(matches) == 0 {
+			b.Fatalf("Search: len=%d err=%v", len(matches), err)
+		}
+	}
+}
