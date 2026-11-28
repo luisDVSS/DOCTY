@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -33,7 +34,7 @@ type Options struct {
 	// removed and the structure is preserved, but no escape sequences are
 	// emitted.
 	Color bool
-	// Width is reserved for future paragraph wrapping. Zero means no wrapping.
+	// Width is the maximum visible line width. Zero disables wrapping.
 	Width int
 	// BaseURL resolves relative links found in the Markdown. It is normally
 	// the URL of the page being rendered.
@@ -51,7 +52,7 @@ func Render(md string, opt Options) string {
 
 // Writer is a streaming Markdown renderer. It buffers partial lines, so it can
 // be used as the destination of an LLM stream without waiting for the whole
-// answer.
+// answer. Tables need one line of lookahead and are emitted as a block.
 type Writer struct {
 	w   io.Writer
 	opt Options
@@ -61,12 +62,17 @@ type Writer struct {
 	fence   byte
 	fenceN  int
 
+	table []string
+
 	started   bool
 	lastBlank bool
 }
 
 // NewWriter returns a streaming renderer that writes to w.
 func NewWriter(w io.Writer, opt Options) *Writer {
+	if opt.Width < 0 {
+		opt.Width = 0
+	}
 	return &Writer{w: w, opt: opt}
 }
 
@@ -87,12 +93,17 @@ func (w *Writer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Close flushes the pending line and closes an open code fence.
+// Close flushes the pending line, any buffered table and an open code fence.
 func (w *Writer) Close() error {
 	if len(w.buf) > 0 {
 		line := string(w.buf)
 		w.buf = nil
 		if err := w.writeLine(line); err != nil {
+			return err
+		}
+	}
+	if len(w.table) > 0 {
+		if err := w.flushTable(); err != nil {
 			return err
 		}
 	}
@@ -135,6 +146,26 @@ func (w *Writer) writeLine(line string) error {
 		return err
 	}
 
+	// A table needs the next line (the delimiter row) to be recognized, so
+	// rows are buffered until a non-row line arrives.
+	if len(w.table) > 0 {
+		if looksLikeTableRow(line) {
+			w.table = append(w.table, line)
+			return nil
+		}
+		if err := w.flushTable(); err != nil {
+			return err
+		}
+	}
+	if looksLikeTableRow(line) {
+		w.table = []string{line}
+		return nil
+	}
+
+	return w.writeBlock(line)
+}
+
+func (w *Writer) writeBlock(line string) error {
 	if strings.TrimSpace(line) == "" {
 		if !w.started || w.lastBlank {
 			return nil
@@ -151,29 +182,42 @@ func (w *Writer) writeLine(line string) error {
 			}
 		}
 		style := w.on(ansiBold) + w.on(ansiCyan)
-		w.started, w.lastBlank = true, false
+		body := w.inline(text, style)
 		if w.opt.Color {
-			_, err := fmt.Fprintf(w.w, "%s%s%s\n\n", style, w.inline(text, style), ansiReset)
-			w.lastBlank = true
+			body = style + body + ansiReset
+		}
+		w.started, w.lastBlank = true, true
+		if err := w.emit("", "", body); err != nil {
 			return err
 		}
-		_, err := fmt.Fprintf(w.w, "%s\n\n", w.inline(text, ""))
-		w.lastBlank = true
+		_, err := io.WriteString(w.w, "\n")
 		return err
 	}
 
 	if isHorizontalRule(line) {
+		n := 40
+		if w.opt.Width > 0 && w.opt.Width < n {
+			n = w.opt.Width
+		}
+		if n < 3 {
+			n = 3
+		}
 		w.started, w.lastBlank = true, false
-		return w.raw(w.dim(strings.Repeat("─", 40)) + "\n")
+		return w.raw(w.dim(strings.Repeat("─", n)) + "\n")
 	}
 
 	if text, ok := blockquote(line); ok {
 		w.started, w.lastBlank = true, false
 		style := w.on(ansiGray) + w.on(ansiItalic)
+		prefix := "│ "
 		if w.opt.Color {
-			return w.raw(w.dim("│ ") + style + w.inline(text, style) + ansiReset + "\n")
+			prefix = w.dim("│ ")
 		}
-		return w.raw("│ " + w.inline(text, "") + "\n")
+		body := w.inline(text, style)
+		if w.opt.Color {
+			body = style + body + ansiReset
+		}
+		return w.emit(prefix, prefix, body)
 	}
 
 	if indent, marker, text, ok := listItem(line); ok {
@@ -181,7 +225,8 @@ func (w *Writer) writeLine(line string) error {
 		// MDN uses "- : description" for definition-style lists.
 		if strings.HasPrefix(text, ":") {
 			text = strings.TrimPrefix(strings.TrimPrefix(text, ":"), " ")
-			return w.raw(indent + "  " + w.inline(text, "") + "\n")
+			prefix := indent + "  "
+			return w.emit(prefix, prefix, w.inline(text, ""))
 		}
 		bullet := marker
 		if marker == "-" || marker == "*" || marker == "+" {
@@ -192,11 +237,36 @@ func (w *Writer) writeLine(line string) error {
 		} else if strings.HasPrefix(strings.ToLower(text), "[x] ") {
 			bullet, text = "☑", text[4:]
 		}
-		return w.raw(indent + w.bullet(bullet) + " " + w.inline(text, "") + "\n")
+		prefix := indent + w.bullet(bullet) + " "
+		cont := indent + strings.Repeat(" ", visibleWidth(w.bullet(bullet))+1)
+		return w.emit(prefix, cont, w.inline(text, ""))
 	}
 
 	w.started, w.lastBlank = true, false
-	return w.raw(w.inline(line, "") + "\n")
+	return w.emit("", "", w.inline(line, ""))
+}
+
+// emit writes text wrapped to the available width. prefix is used on the first
+// line and cont on continuation lines; both must have the same visible width.
+func (w *Writer) emit(prefix, cont, text string) error {
+	avail := 0
+	if w.opt.Width > 0 {
+		avail = w.opt.Width - visibleWidth(prefix)
+		if avail < 10 {
+			avail = 10
+		}
+	}
+	lines := wrapANSI(text, avail, w.opt.Color)
+	for i, line := range lines {
+		p := prefix
+		if i > 0 {
+			p = cont
+		}
+		if _, err := io.WriteString(w.w, p+line+"\n"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *Writer) raw(s string) error {
@@ -611,4 +681,401 @@ func isClosingFence(line string, ch byte, n int) bool {
 		return false
 	}
 	return strings.TrimSpace(t[m:]) == ""
+}
+
+// --- tables ---------------------------------------------------------------
+
+type align int
+
+const (
+	alignLeft align = iota
+	alignRight
+	alignCenter
+)
+
+var delimRE = regexp.MustCompile(`^:?-+:?$`)
+
+func looksLikeTableRow(line string) bool {
+	return strings.Contains(line, "|") && strings.TrimSpace(line) != ""
+}
+
+func isDelimiterRow(line string) bool {
+	cells := splitRow(line)
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		if !delimRE.MatchString(strings.TrimSpace(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitRow splits a table row into cells, honoring escaped pipes and dropping
+// the optional outer pipes.
+func splitRow(line string) []string {
+	s := strings.TrimSpace(line)
+	if strings.HasPrefix(s, "|") {
+		s = s[1:]
+	}
+	if strings.HasSuffix(s, "|") && !strings.HasSuffix(s, `\|`) {
+		s = s[:len(s)-1]
+	}
+	var cells []string
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '|' {
+			b.WriteByte('|')
+			i++
+			continue
+		}
+		if s[i] == '|' {
+			cells = append(cells, strings.TrimSpace(b.String()))
+			b.Reset()
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	cells = append(cells, strings.TrimSpace(b.String()))
+	return cells
+}
+
+func parseAlign(cell string) align {
+	c := strings.TrimSpace(cell)
+	left := strings.HasPrefix(c, ":")
+	right := strings.HasSuffix(c, ":")
+	switch {
+	case left && right:
+		return alignCenter
+	case right:
+		return alignRight
+	default:
+		return alignLeft
+	}
+}
+
+func (w *Writer) flushTable() error {
+	rows := w.table
+	w.table = nil
+	if len(rows) >= 2 && isDelimiterRow(rows[1]) {
+		return w.renderTable(rows)
+	}
+	for _, row := range rows {
+		if err := w.writeBlock(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Writer) renderTable(rows []string) error {
+	head := splitRow(rows[0])
+	delim := splitRow(rows[1])
+	var body [][]string
+	for _, row := range rows[2:] {
+		body = append(body, splitRow(row))
+	}
+
+	cols := len(head)
+	for _, row := range body {
+		if len(row) > cols {
+			cols = len(row)
+		}
+	}
+	if len(delim) > cols {
+		cols = len(delim)
+	}
+	if cols == 0 {
+		return nil
+	}
+
+	aligns := make([]align, cols)
+	for i := 0; i < cols && i < len(delim); i++ {
+		aligns[i] = parseAlign(delim[i])
+	}
+
+	padRow := func(row []string) []string {
+		out := make([]string, cols)
+		copy(out, row)
+		return out
+	}
+	head = padRow(head)
+	for i := range body {
+		body[i] = padRow(body[i])
+	}
+
+	headerStyle := w.on(ansiBold)
+	headCells := make([]string, cols)
+	widths := make([]int, cols)
+	for i, cell := range head {
+		headCells[i] = headerStyle + w.inline(cell, headerStyle) + w.on(ansiBoldOff)
+		widths[i] = max(3, visibleWidth(headCells[i]))
+	}
+
+	bodyCells := make([][]string, len(body))
+	for r, row := range body {
+		bodyCells[r] = make([]string, cols)
+		for i, cell := range row {
+			bodyCells[r][i] = w.inline(cell, "")
+			if n := visibleWidth(bodyCells[r][i]); n > widths[i] {
+				widths[i] = n
+			}
+		}
+	}
+	if w.opt.Width > 0 {
+		shrinkWidths(widths, w.opt.Width)
+	}
+
+	bar := "│"
+	if w.opt.Color {
+		bar = w.dim("│")
+	}
+
+	writeRow := func(cells []string) error {
+		wrapped := make([][]string, cols)
+		height := 1
+		for i := range cells {
+			wrapped[i] = wrapANSI(cells[i], widths[i], w.opt.Color)
+			if len(wrapped[i]) > height {
+				height = len(wrapped[i])
+			}
+		}
+		for line := 0; line < height; line++ {
+			var b strings.Builder
+			for i := 0; i < cols; i++ {
+				if i > 0 {
+					b.WriteString(" " + bar + " ")
+				}
+				cell := ""
+				if line < len(wrapped[i]) {
+					cell = wrapped[i][line]
+				}
+				b.WriteString(w.padCell(cell, widths[i], aligns[i]))
+			}
+			line := strings.TrimRight(b.String(), " ")
+			if _, err := io.WriteString(w.w, line+"\n"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if w.started && !w.lastBlank {
+		if _, err := io.WriteString(w.w, "\n"); err != nil {
+			return err
+		}
+	}
+	w.started, w.lastBlank = true, false
+
+	if err := writeRow(headCells); err != nil {
+		return err
+	}
+
+	var rule strings.Builder
+	for i := 0; i < cols; i++ {
+		if i > 0 {
+			rule.WriteString("─┼─")
+		}
+		rule.WriteString(strings.Repeat("─", widths[i]))
+	}
+	if err := w.raw(w.dim(rule.String()) + "\n"); err != nil {
+		return err
+	}
+
+	for _, cells := range bodyCells {
+		if err := writeRow(cells); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Writer) padCell(s string, width int, a align) string {
+	gap := width - visibleWidth(s)
+	if gap <= 0 {
+		return s
+	}
+	switch a {
+	case alignRight:
+		return strings.Repeat(" ", gap) + s
+	case alignCenter:
+		left := gap / 2
+		return strings.Repeat(" ", left) + s + strings.Repeat(" ", gap-left)
+	default:
+		return s + strings.Repeat(" ", gap)
+	}
+}
+
+// shrinkWidths narrows the widest columns until the table fits in avail.
+func shrinkWidths(widths []int, avail int) {
+	total := 3 * (len(widths) - 1)
+	for _, n := range widths {
+		total += n
+	}
+	for total > avail {
+		idx := -1
+		for i, n := range widths {
+			if n > 3 && (idx < 0 || n > widths[idx]) {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			return
+		}
+		widths[idx]--
+		total--
+	}
+}
+
+// --- width and wrapping ---------------------------------------------------
+
+// visibleWidth returns the number of terminal columns s occupies, ignoring
+// ANSI escape sequences and counting wide characters as two columns.
+func visibleWidth(s string) int {
+	width := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] >= '0' && s[j] <= '9' || s[j] == ';' || s[j] == '?') {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				i = j + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		width += runeWidth(r)
+		i += size
+	}
+	return width
+}
+
+func runeWidth(r rune) int {
+	switch {
+	case r == 0 || r < 32:
+		return 0
+	case r >= 0x300 && r <= 0x36f: // combining marks
+		return 0
+	case r == 0x200b || r == 0x200c || r == 0x200d || r == 0xfeff:
+		return 0
+	case r >= 0x1100 && (r <= 0x115f ||
+		r == 0x2329 || r == 0x232a ||
+		(r >= 0x2e80 && r <= 0xa4cf && r != 0x303f) ||
+		(r >= 0xac00 && r <= 0xd7a3) ||
+		(r >= 0xf900 && r <= 0xfaff) ||
+		(r >= 0xfe10 && r <= 0xfe19) ||
+		(r >= 0xfe30 && r <= 0xfe6f) ||
+		(r >= 0xff00 && r <= 0xff60) ||
+		(r >= 0xffe0 && r <= 0xffe6) ||
+		(r >= 0x1f300 && r <= 0x1f64f) ||
+		(r >= 0x1f900 && r <= 0x1f9ff) ||
+		(r >= 0x20000 && r <= 0x3fffd)):
+		return 2
+	}
+	return 1
+}
+
+// sgrState tracks the styles that must be reapplied after a wrapped line.
+type sgrState struct {
+	bold   bool
+	italic bool
+	fg     string
+}
+
+func (s *sgrState) scan(text string) {
+	for i := 0; i < len(text); {
+		if text[i] == 0x1b && i+1 < len(text) && text[i+1] == '[' {
+			j := i + 2
+			for j < len(text) && (text[j] >= '0' && text[j] <= '9' || text[j] == ';') {
+				j++
+			}
+			if j < len(text) && text[j] == 'm' {
+				s.apply(text[i+2 : j])
+				i = j + 1
+				continue
+			}
+		}
+		i++
+	}
+}
+
+func (s *sgrState) apply(code string) {
+	for _, part := range strings.Split(code, ";") {
+		switch part {
+		case "", "0":
+			s.bold, s.italic, s.fg = false, false, ""
+		case "1":
+			s.bold = true
+		case "22":
+			s.bold = false
+		case "3":
+			s.italic = true
+		case "23":
+			s.italic = false
+		case "31", "32", "33", "34", "35", "36", "90":
+			s.fg = "\x1b[" + part + "m"
+		case "39":
+			s.fg = ""
+		}
+	}
+}
+
+func (s sgrState) codes() string {
+	var b strings.Builder
+	if s.bold {
+		b.WriteString(ansiBold)
+	}
+	if s.italic {
+		b.WriteString(ansiItalic)
+	}
+	b.WriteString(s.fg)
+	return b.String()
+}
+
+// wrapANSI greedily wraps styled text at spaces. Words longer than the width
+// are kept intact so identifiers and URLs stay copy-pasteable. Styles open at a
+// line break are closed and reopened on the next line.
+func wrapANSI(s string, width int, color bool) []string {
+	if width <= 0 || visibleWidth(s) <= width {
+		return []string{s}
+	}
+	var (
+		lines []string
+		cur   strings.Builder
+		curW  int
+		st    sgrState
+	)
+	newLine := func() {
+		line := cur.String()
+		if color && st.codes() != "" {
+			line += ansiReset
+		}
+		lines = append(lines, line)
+		cur.Reset()
+		curW = 0
+		if color {
+			cur.WriteString(st.codes())
+		}
+	}
+
+	words := strings.Split(s, " ")
+	for i, word := range words {
+		ww := visibleWidth(word)
+		if i > 0 && curW > 0 && curW+1+ww > width {
+			newLine()
+		}
+		if curW > 0 {
+			cur.WriteByte(' ')
+			curW++
+		}
+		cur.WriteString(word)
+		curW += ww
+		st.scan(word)
+	}
+	if curW > 0 || strings.TrimSpace(cur.String()) != "" {
+		lines = append(lines, cur.String())
+	}
+	return lines
 }

@@ -118,6 +118,145 @@ func TestWriterColorMatchesRender(t *testing.T) {
 	}
 }
 
+func TestRenderTable(t *testing.T) {
+	in := "| Name | Age |\n|:-----|----:|\n| Ana | 30 |\n| Luis | 4 |\n"
+	want := "Name │ Age\n" +
+		"─────┼────\n" +
+		"Ana  │  30\n" +
+		"Luis │   4"
+	if got := plain(in); got != want {
+		t.Errorf("Render() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderTableCenterAndEscapedPipe(t *testing.T) {
+	in := "| a | b |\n|:--:|:--|\n| x \\| y | z |\n"
+	// Column a is centered and 5 columns wide ("x | y").
+	want := "  a   │ b\n" +
+		"──────┼────\n" +
+		"x | y │ z"
+	if got := plain(in); got != want {
+		t.Errorf("Render() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderTableFitsWidth(t *testing.T) {
+	in := "| Columna muy larga | Otra columna larga |\n|---|---|\n| uno dos tres cuatro cinco | seis siete ocho nueve diez |\n"
+	got := Render(in, Options{Width: 30})
+	for _, line := range strings.Split(got, "\n") {
+		if w := visibleWidth(line); w > 30 {
+			t.Errorf("línea de %d columnas: %q", w, line)
+		}
+	}
+	if !strings.Contains(got, "Columna") || !strings.Contains(got, "diez") {
+		t.Errorf("la tabla perdió contenido:\n%s", got)
+	}
+}
+
+func TestRenderPipeWithoutTableStaysText(t *testing.T) {
+	in := "a | b\n\n| suelto\n"
+	got := plain(in)
+	if !strings.Contains(got, "a | b") || !strings.Contains(got, "| suelto") {
+		t.Errorf("Render() = %q", got)
+	}
+}
+
+func TestRenderWrapsParagraph(t *testing.T) {
+	in := "uno dos tres cuatro cinco seis siete"
+	want := "uno dos tres cuatro\ncinco seis siete"
+	if got := Render(in, Options{Width: 20}); got != want {
+		t.Errorf("Render() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderWrapsListWithHangingIndent(t *testing.T) {
+	in := "- uno dos tres cuatro cinco"
+	want := "• uno dos tres\n  cuatro cinco"
+	if got := Render(in, Options{Width: 14}); got != want {
+		t.Errorf("Render() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderWrapsBlockquote(t *testing.T) {
+	in := "> uno dos tres cuatro cinco"
+	want := "│ uno dos tres\n│ cuatro cinco"
+	if got := Render(in, Options{Width: 14}); got != want {
+		t.Errorf("Render() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestRenderDoesNotBreakLongWords(t *testing.T) {
+	word := "Array.prototype.flatMap"
+	if got := Render(word, Options{Width: 10}); got != word {
+		t.Errorf("Render() = %q, want %q", got, word)
+	}
+}
+
+func TestRenderWrappedColorKeepsStyles(t *testing.T) {
+	got := Render("**uno dos tres cuatro cinco**", Options{Width: 12, Color: true})
+	lines := strings.Split(got, "\n")
+	if len(lines) != 2 {
+		t.Fatalf("líneas = %d: %q", len(lines), got)
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, ansiBold) {
+			t.Errorf("la línea no reabre la negrita: %q", line)
+		}
+		var st sgrState
+		st.scan(line)
+		if st.codes() != "" {
+			t.Errorf("la línea deja estilos abiertos: %q", line)
+		}
+	}
+}
+
+func TestVisibleWidth(t *testing.T) {
+	tests := []struct {
+		in   string
+		want int
+	}{
+		{"abc", 3},
+		{ansiBold + "abc" + ansiReset, 3},
+		{"日本", 4},
+		{"a\u0301", 1},
+		{"", 0},
+	}
+	for _, tt := range tests {
+		if got := visibleWidth(tt.in); got != tt.want {
+			t.Errorf("visibleWidth(%q) = %d, want %d", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestWriterTableAcrossWrites(t *testing.T) {
+	in := "| a | b |\n|---|---|\n| 1 | 2 |\n\ndespués"
+	var b strings.Builder
+	w := NewWriter(&b, Options{Width: 40})
+	for _, part := range []string{"| a |", " b |\n|---", "|---|\n| 1 |", " 2 |\n", "\ndespués"} {
+		if _, err := io.WriteString(w, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimRight(b.String(), "\n")
+	want := Render(in, Options{Width: 40})
+	if got != want {
+		t.Errorf("stream =\n%q\nRender =\n%q", got, want)
+	}
+}
+
+func TestRenderTableWithColorFitsWidth(t *testing.T) {
+	in := "| Nombre | Descripción |\n|---|---|\n| map | transforma cada elemento del array |\n"
+	got := Render(in, Options{Width: 32, Color: true})
+	for _, line := range strings.Split(got, "\n") {
+		if w := visibleWidth(line); w > 32 {
+			t.Errorf("línea de %d columnas: %q", w, line)
+		}
+	}
+}
+
 func TestWriterMatchesRender(t *testing.T) {
 	in := "# Hola\n\nTexto **fuerte** y `code`.\n\n```js\nconst x = 1;\n```\n"
 	var b strings.Builder
